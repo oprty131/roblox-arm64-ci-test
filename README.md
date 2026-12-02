@@ -8,17 +8,18 @@ The executor APK itself lives in the private repo
 `executor-v965` (`dist/TBO-2.748.1527.apk`). Nothing from that repo is copied
 here — the workflow downloads it with a token secret.
 
-## Why `macos-14` and not `ubuntu-24.04-arm`
+## Why `macos-15` (Apple Silicon) and not `ubuntu-24.04-arm`
 
 Google does **not** ship the Android Emulator for linux-aarch64. On an arm64
 Linux host, `sdkmanager --list` offers `platform-tools` and the
 `system-images;android-34;google_apis;arm64-v8a` image but **no `emulator`
 package at all**, so there is nothing that can boot an AVD.
 
-`macos-14` is Apple Silicon (arm64) and Google *does* publish the darwin-arm64
-emulator, where the arm64-v8a image runs on **Hypervisor.framework** (native, not
+`macos-15` on this account is Apple Silicon (arm64) and Google *does* publish the
+darwin-arm64 emulator, where the arm64-v8a image runs on **Hypervisor.framework** (native, not
 QEMU translation). It is free for public repositories, which is why this repo is
-public.
+public. (`macos-14` resolves to an unsupported arm64 configuration on this
+account; `macos-15` is the label that actually provisions.)
 
 ## Trigger a run
 
