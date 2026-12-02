@@ -1,0 +1,26 @@
+name: arm64-runner-probe
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Uname + KVM + qemu
+        run: |
+          set -uo pipefail
+          uname -a
+          echo "--- kvm"
+          ls -l /dev/kvm 2>&1 || true
+          [ -r /dev/kvm ] && echo "KVM_READABLE=1" || echo "KVM_READABLE=0"
+          echo "--- qemu on host"
+          (command -v qemu-system-aarch64 && qemu-system-aarch64 --version | head -2) || echo "no host qemu"
+          echo "--- cpus/mem"
+          nproc; free -m | head -2
+          echo "--- sdkmanager emulator archives"
+          echo "--- android sdk present?"
+          ls /usr/local/lib/android/sdk 2>/dev/null | head || echo "no sdk"
