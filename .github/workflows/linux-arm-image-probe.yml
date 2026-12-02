@@ -1,0 +1,101 @@
+name: linux-arm-image-probe
+
+# Plan B: can an x86_64 Linux runner boot the arm64-v8a image under QEMU TCG?
+# The emulator's own docs say ARM images run in software emulation, but recent
+# releases also print "Avd's CPU Architecture 'arm64' is not supported by the
+# QEMU2 emulator on x86_64 host". Measure it instead of trusting either memory.
+#   - qemu-system-aarch64 -accel help
+#   - 60 s attempt with -accel off, full verbose tail
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  API: "34"
+  AVD: arm_on_x64
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          mkdir -p "$SDK"
+          if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            URL="$(python3 -c 'import urllib.request as u, xml.etree.ElementTree as ET; r = ET.fromstring(u.urlopen("https://dl.google.com/android/repository/repository2-3.xml", timeout=60).read()); print([a.find("complete/url").text for p in r.iter("remotePackage") if p.get("path") == "cmdline-tools;latest" for a in p.iter("archive") if a.findtext("host-os") == "linux"][0])')"
+            curl -fsSL "$URL" -o /tmp/clt.zip
+            rm -rf "$SDK/cmdline-tools"; mkdir -p "$SDK/cmdline-tools"
+            unzip -q /tmp/clt.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          fi
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" \
+            "system-images;android-${API};google_apis;arm64-v8a" >/dev/null 2>&1 || true
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator"      >> "$GITHUB_PATH"
+          uname -m
+          ls "$SDK/emulator/qemu/" || true
+
+      - name: KVM facts
+        run: |
+          set -uo pipefail
+          ls -l /dev/kvm 2>&1 || true
+          grep -cE 'vmx|svm' /proc/cpuinfo || true
+
+      - name: Create arm64 AVD
+        run: |
+          set -euo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          echo "no" | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n "$AVD" -k "system-images;android-${API};google_apis;arm64-v8a" \
+            -d pixel_6 --force
+
+      - name: qemu accelerators
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          Q="$SDK/emulator/qemu/linux-x86_64/qemu-system-aarch64"
+          ls -l "$Q" || true
+          echo "=== -accel help"
+          "$Q" -accel help 2>&1 | head -20 || true
+
+      - name: 60 s attempt (-accel off, verbose)
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          export ANDROID_I_WANT_MY_TCG=yes
+          nohup "$SDK/emulator/emulator" -avd "$AVD" \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            -gpu swiftshader_indirect -accel off -verbose \
+            > emu.log 2>&1 &
+          PID=$!
+          adb start-server >/dev/null 2>&1 || true
+          for i in $(seq 1 12); do
+            sleep 5
+            if ! kill -0 "$PID" 2>/dev/null; then echo "process exited at t+$(( i * 5 ))s"; break; fi
+          done
+          echo "=== devices"; adb devices -l || true
+          echo "=== boot_completed"; adb shell getprop sys.boot_completed 2>&1 | head -2 || true
+          kill "$PID" 2>/dev/null || true
+          echo "=== log (accel/boot lines)"
+          grep -aiE 'accel|hvf|tcg|PANIC|ERROR|not supported|boot_completed|console' emu.log | head -40
+          echo "=== log tail"
+          tail -30 emu.log || true
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm-image-${{ github.run_id }}
+          path: emu.log
+          if-no-files-found: warn
+          retention-days: 7
