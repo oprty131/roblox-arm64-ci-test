@@ -1,5 +1,12 @@
 # roblox-arm64-ci-test
 
+> **STATUS: DISPROVEN — see [VERDICT.md](VERDICT.md).** No GitHub-hosted runner
+> available to this account can run this client. The arm64 client faults inside
+> `libndk_translation`'s JIT trampoline at the same guest offset on Android 11
+> and Android 14, and hosted device farms cannot restore a session (they are
+> non-rooted). This repo is kept as the measurement record; `roblox-test.yml` is
+> **not runnable**.
+
 Automated **arm64-v8a** Roblox + executor testing on GitHub Actions, so a device
 session is a log away instead of a manual chore.
 
@@ -8,18 +15,17 @@ The executor APK itself lives in the private repo
 `executor-v965` (`dist/TBO-2.748.1527.apk`). Nothing from that repo is copied
 here — the workflow downloads it with a token secret.
 
-## Why `macos-15` (Apple Silicon) and not `ubuntu-24.04-arm`
+## Routes tried, and why each failed
 
-Google does **not** ship the Android Emulator for linux-aarch64. On an arm64
-Linux host, `sdkmanager --list` offers `platform-tools` and the
-`system-images;android-34;google_apis;arm64-v8a` image but **no `emulator`
-package at all**, so there is nothing that can boot an AVD.
+| route | result |
+| --- | --- |
+| `ubuntu-24.04-arm` (aarch64) + emulator | `KVM_READABLE=0`, no host qemu, and the SDK ships **no `emulator` package for linux-aarch64** |
+| `macos-15` (Apple Silicon) + `darwin_aarch64` emulator | provisions arm64, but `HV_UNSUPPORTED` — no nested virtualization |
+| `ubuntu-latest` x86_64 Google **Play** image + ARM→x86 `libndk_translation` | boots, installs the arm64 APK (`primaryCpuAbi=arm64-v8a`), starts the activity, then `SIGSEGV SEGV_ACCERR` with `fault_addr == pc` inside `DoJavaVMTrampoline_GetEnv+53` — identical guest offset `+0x613739c` on API 30 and API 34 |
+| `ubuntu-latest` x86_64 API 33 image | no ARM bridge → `INSTALL_FAILED_NO_MATCHING_ABIS` |
+| Firebase Test Lab / BrowserStack / Device Farm | non-rooted, so `/data/data/com.roblox.client` cannot be restored → stops at the login screen |
 
-`macos-15` on this account is Apple Silicon (arm64) and Google *does* publish the
-darwin-arm64 emulator, where the arm64-v8a image runs on **Hypervisor.framework** (native, not
-QEMU translation). It is free for public repositories, which is why this repo is
-public. (`macos-14` resolves to an unsupported arm64 configuration on this
-account; `macos-15` is the label that actually provisions.)
+`VERDICT.md` carries the run ids, exit reasons and backtraces.
 
 ## Trigger a run
 
