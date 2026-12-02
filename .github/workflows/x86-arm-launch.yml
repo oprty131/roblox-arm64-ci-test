@@ -1,0 +1,178 @@
+name: x86-arm-launch
+
+# MEASURED so far (2026-12-02):
+#   linux/aarch64 runner  -> no emulator published for that host
+#   macos-15              -> guest inside a guest: HV_UNSUPPORTED, launcher always
+#                            appends -enable-hvf
+#   ubuntu x64 + arm64 sysimg -> FATAL: Avd's CPU Architecture 'arm64' is not
+#                            supported by the QEMU2 emulator on x86_64 host
+#   ubuntu x64 + PLAY x86_64 image -> BOOTS in 30s, abilist contains arm64-v8a,
+#                            /system/lib64/libndk_translation.so present, and the
+#                            arm64-only executor APK INSTALLS (Success) and
+#                            appears as com.roblox.client.
+#                            The first attempt launched the wrong component
+#                            (com.roblox.client/.ActivitySplash); the manifest
+#                            declares an activity-alias LauncherAliasMain whose
+#                            target is com.roblox.client.startup.ActivitySplash.
+# This probe therefore asks the remaining question: does the arm64 engine RUN
+# under Google's ARM translation, and does libandroidcore.so load inside it?
+
+on:
+  workflow_dispatch:
+    inputs:
+      api:
+        description: "Play image API level (30 or 31)"
+        default: "30"
+      settle:
+        description: "seconds to wait after launch before the first screenshot"
+        default: "30"
+
+permissions:
+  contents: read
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      API: ${{ inputs.api || '30' }}
+      AVD: x86_arm
+      ANDROID_USER_HOME: /home/runner/.android
+      ANDROID_AVD_HOME: /home/runner/.android/avd
+      ANDROID_EMULATOR_HOME: /home/runner/.android
+      TAG: google_apis_playstore
+      ABI: x86_64
+
+    steps:
+      - name: KVM
+        run: |
+          set -uo pipefail
+          ls -l /dev/kvm || true
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
+          nproc; free -m | head -2
+
+      - name: SDK + play image
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator"      >> "$GITHUB_PATH"
+          if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            URL="$(python3 -c 'import urllib.request as u, xml.etree.ElementTree as ET; r = ET.fromstring(u.urlopen("https://dl.google.com/android/repository/repository2-3.xml", timeout=60).read()); print([a.find("complete/url").text for p in r.iter("remotePackage") if p.get("path") == "cmdline-tools;latest" for a in p.iter("archive") if a.findtext("host-os") == "linux"][0])')"
+            curl -fsSL "$URL" -o /tmp/clt.zip
+            rm -rf "$SDK/cmdline-tools"; mkdir -p "$SDK/cmdline-tools"
+            unzip -q /tmp/clt.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          fi
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" "system-images;android-${API};${TAG};${ABI}"
+          mkdir -p "$ANDROID_AVD_HOME"
+
+      - name: Create AVD + boot
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          echo "no" | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n "$AVD" -k "system-images;android-${API};${TAG};${ABI}" -d pixel_6 --force
+          nohup "$SDK/emulator/emulator" -avd "$AVD" \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            -no-boot-anim -memory 4096 -cores 4 \
+            -gpu swiftshader_indirect -accel auto -verbose \
+            > emu.log 2>&1 &
+          adb start-server >/dev/null 2>&1 || true
+          BOOTED=0
+          for i in $(seq 1 72); do
+            sleep 5
+            B="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
+            if [ "$B" = "1" ]; then BOOTED=1; echo "BOOT at t+$(( i * 5 ))s"; break; fi
+          done
+          echo "BOOTED=$BOOTED"; echo "$BOOTED" > booted.txt
+          [ "$BOOTED" = "1" ] || { tail -60 emu.log || true; exit 0; }
+          adb shell settings put global verifier_verify_adb_installs 0 || true
+          adb shell settings put global package_verifier_user_consent -1 || true
+          echo "adb root => $(adb root 2>&1 | tr -d '\r')"
+          echo "--- bridge props"
+          for p in ro.dalvik.vm.native.bridge ro.enable.native.bridge.exec ro.product.cpu.abilist64; do
+            echo "$p=$(adb shell getprop $p | tr -d '\r')"
+          done
+
+      - name: Install executor APK
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ "$(cat booted.txt 2>/dev/null)" != "1" ]; then echo "no boot"; exit 0; fi
+          mkdir -p apk && cd apk
+          gh release download executor-v965 -R oprty131/androidcore -p '*.apk' --clobber || echo "!! download failed"
+          cd ..
+          APK="$(ls apk/*.apk | head -1)"; echo "APK=$APK"
+          adb install -r -g -d "$APK" 2>&1 | tail -3
+          echo "--- primaryCpuAbi / version"
+          adb shell dumpsys package com.roblox.client 2>/dev/null \
+            | grep -aiE 'primaryCpuAbi|versionName|codePath|nativeLibrary' | head -10 || true
+          echo "--- app-op / install state"
+          adb shell pm list packages -f | grep -i roblox || true
+
+      - name: Launch Roblox and measure
+        if: always()
+        run: |
+          set -uo pipefail
+          if [ "$(cat booted.txt 2>/dev/null)" != "1" ]; then echo "no boot"; exit 0; fi
+          SETTLE="${{ inputs.settle || '30' }}"
+          COMP="$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER com.roblox.client 2>/dev/null | tr -d '\r' | tail -1)"
+          echo "RESOLVED=$COMP"
+          [ -n "$COMP" ] || COMP="com.roblox.client/com.roblox.client.startup.LauncherAliasMain"
+          echo "=== launch $COMP"
+          adb shell am start -W -n "$COMP" 2>&1 | head -12 || true
+          sleep "$SETTLE"
+          echo "=== processes"
+          adb shell 'ps -A -o PID,PPID,ARGS 2>/dev/null | grep -i roblox' | head -10 || true
+          PID="$(adb shell 'pidof com.roblox.client' 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+          echo "PID=$PID"
+          if [ -n "$PID" ]; then
+            echo "=== maps: translated arm64 libs the process has loaded"
+            adb shell "cat /proc/$PID/maps 2>/dev/null" | grep -E '/system/lib64/arm64/|libroblox|libandroidcore|libndk_translation' | head -25 || true
+            echo "=== maps: abi marker"
+            adb shell "cat /proc/$PID/maps 2>/dev/null" | awk -F/ '/lib/ {print $2"/"$3}' | sort -u | head -20 || true
+          fi
+          echo "=== dumpsys activity (top)"
+          adb shell dumpsys activity activities 2>/dev/null | grep -aiE 'mResumedActivity|topResumedActivity|com.roblox' | head -10 || true
+          echo "=== logcat (linker / bridge / roblox / mod)"
+          adb logcat -d -v brief 2>/dev/null \
+            | grep -aiE 'androidcore|robloxmod|libroblox|ndk_translation|native.bridge|arm64|UnsatisfiedLink|dlopen|FATAL EXCEPTION|INSTALL_FAILED|SIGSEGV|SIGILL|linker' \
+            | tail -80 || true
+          echo "=== stage log dir"
+          adb shell 'ls -l /sdcard/Android/media/com.roblox.client/ 2>/dev/null' | head -10 || true
+          for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+            sleep 10
+            adb exec-out screencap -p > "shot_$n.png" 2>/dev/null || true
+            if [ -f "shot_$n.png" ]; then printf 't+%ss shot=%s bytes\n' "$(( SETTLE + n * 10 ))" "$(stat -c%s "shot_$n.png")"; fi
+            if adb shell 'test -f /sdcard/Android/media/com.roblox.client/robloxmod_crash.log' 2>/dev/null; then
+              echo "STAGE LOG EXISTS at t+$(( SETTLE + n * 10 ))s"; break
+            fi
+            [ "$n" -ge 6 ] && adb shell 'ls -l /sdcard/Android/media/com.roblox.client/ 2>/dev/null' | head -3 || true
+          done
+          adb pull /sdcard/Android/media/com.roblox.client/robloxmod_crash.log stage.log 2>/dev/null || true
+          if [ -f stage.log ]; then
+            echo "=== stage log head"; head -30 stage.log || true
+            echo "=== stage log tail"; tail -40 stage.log || true
+          fi
+          echo "=== final process check"
+          adb shell 'ps -A -o PID,ARGS 2>/dev/null | grep -i roblox' | head -5 || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x86-arm-launch-${{ github.run_id }}
+          path: |
+            emu.log
+            booted.txt
+            shot_*.png
+            stage.log
+          if-no-files-found: warn
+          retention-days: 7
