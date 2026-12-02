@@ -1,0 +1,66 @@
+name: qemu-tcg-probe
+
+# Measured on macos-15 (Apple M1 Virtual, no nested virt):
+#   HVF error: HV_UNSUPPORTED
+#   with ANDROID_I_WANT_MY_TCG=yes + -accel off the emulator says
+#   "CPU Acceleration: working, but disabled by user" ... and then still
+#   passes "-enable-hvf" to qemu-system-aarch64-headless, which dies.
+# So the question is whether the fork's QEMU binary itself carries the TCG
+# accelerator (then a direct qemu invocation, bypassing the emulator's arg
+# builder, could boot the image in software).
+# This probe answers it in ~1 minute: qemu -accel help / -machine help.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Install emulator package
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          mkdir -p "$SDK"
+          if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            URL="$(python3 -c 'import urllib.request as u, xml.etree.ElementTree as ET; r = ET.fromstring(u.urlopen("https://dl.google.com/android/repository/repository2-3.xml", timeout=60).read()); print([a.find("complete/url").text for p in r.iter("remotePackage") if p.get("path") == "cmdline-tools;latest" for a in p.iter("archive") if a.findtext("host-os") == "macosx"][0])')"
+            curl -fsSL "$URL" -o /tmp/clt.zip
+            rm -rf "$SDK/cmdline-tools"
+            mkdir -p "$SDK/cmdline-tools"
+            unzip -q /tmp/clt.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          fi
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install "platform-tools" "emulator" >/dev/null 2>&1 || true
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator"      >> "$GITHUB_PATH"
+
+      - name: QEMU accelerators available in the fork binary
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          ls -l "$SDK/emulator/qemu/" || true
+          Q="$SDK/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless"
+          ls -l "$Q" || true
+          echo "=== -accel help"
+          "$Q" -accel help 2>&1 | head -20
+          echo "rc=$?"
+          echo "=== -machine help (first 12)"
+          "$Q" -machine help 2>&1 | head -12
+          echo "=== strings: accel names"
+          strings "$Q" 2>/dev/null | grep -aE '^(tcg|hvf|kvm|xen|whpx)$' | sort -u | head
+
+      - name: Record facts in the summary
+        if: always()
+        run: |
+          {
+            echo "### qemu-tcg-probe"
+            echo "- host arch: $(uname -m)"
+            echo "- hv_vmm_present: $(sysctl -n kern.hv_vmm_present 2>&1 || true)"
+          } >> "$GITHUB_STEP_SUMMARY"
