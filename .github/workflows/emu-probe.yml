@@ -1,0 +1,122 @@
+name: emu-probe
+
+# Fast diagnostic: can this macOS arm64 runner boot an arm64-v8a AVD at all?
+# The main workflow's boot step waits up to 26 minutes; this probe answers the
+# question in ~5 by running the emulator for 75 s with -verbose and printing
+# the reason it stopped.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  API: "34"
+  AVD: probe_avd
+
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Resolve SDK and packages
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          mkdir -p "$SDK"
+          if [ ! -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            URL="$(python3 -c 'import urllib.request as u, xml.etree.ElementTree as ET; r = ET.fromstring(u.urlopen("https://dl.google.com/android/repository/repository2-3.xml", timeout=60).read()); print([a.find("complete/url").text for p in r.iter("remotePackage") if p.get("path") == "cmdline-tools;latest" for a in p.iter("archive") if a.findtext("host-os") == "macosx"][0])')"
+            curl -fsSL "$URL" -o /tmp/clt.zip
+            rm -rf "$SDK/cmdline-tools"
+            mkdir -p "$SDK/cmdline-tools"
+            unzip -q /tmp/clt.zip -d "$SDK/cmdline-tools"
+            mv "$SDK/cmdline-tools/cmdline-tools" "$SDK/cmdline-tools/latest"
+          fi
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" \
+            "system-images;android-${API};google_apis;arm64-v8a" >/dev/null 2>&1
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator"      >> "$GITHUB_PATH"
+
+      - name: Virtualisation facts
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          uname -m
+          sysctl -n machdep.cpu.brand_string || true
+          echo "hv_vmm_present=$(sysctl -n kern.hv_vmm_present 2>&1 || true)"
+          sysctl -a 2>/dev/null | grep -iE 'hv_|hypervisor|optional.arm' | head -20 || true
+          echo "--- emulator -version"
+          "$SDK/emulator/emulator" -version 2>&1 | head -6 || true
+          echo "--- emulator -accel-check"
+          set +e
+          "$SDK/emulator/emulator" -accel-check 2>&1 | head -20
+          echo "accel-check rc=$?"
+          echo "--- image dir"
+          ls -l "$SDK/system-images/android-${API}/google_apis/arm64-v8a/" | head -10 || true
+
+      - name: Create AVD
+        run: |
+          set -euo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          echo "no" | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n "$AVD" -k "system-images;android-${API};google_apis;arm64-v8a" \
+            -d pixel_6 --force
+          CFG="$HOME/.android/avd/${AVD}.avd/config.ini"
+          {
+            echo "hw.ramSize=4096"
+            echo "hw.keyboard=yes"
+            echo "hw.gpu.mode=swiftshader_indirect"
+            echo "hw.gpu.enabled=yes"
+          } >> "$CFG"
+          grep -E 'image.sysdir|hw.ramSize|hw.gpu' "$CFG" || true
+
+      - name: Attempt 1 - hardware acceleration (auto)
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          nohup "$SDK/emulator/emulator" -avd "$AVD" \
+            -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -accel auto -verbose \
+            > emu_hvf.log 2>&1 &
+          PID=$!
+          sleep 75
+          echo "--- process alive? $(ps -p $PID >/dev/null && echo yes || echo no)"
+          adb start-server >/dev/null 2>&1 || true
+          adb devices -l || true
+          kill $PID 2>/dev/null || true
+          sleep 1
+          echo "--- emu_hvf.log (last 80)"
+          tail -80 emu_hvf.log || true
+
+      - name: Attempt 2 - software (-accel off)
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          nohup "$SDK/emulator/emulator" -avd "$AVD" \
+            -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -accel off -verbose \
+            > emu_soft.log 2>&1 &
+          PID=$!
+          sleep 45
+          echo "--- process alive? $(ps -p $PID >/dev/null && echo yes || echo no)"
+          adb devices -l || true
+          kill $PID 2>/dev/null || true
+          sleep 1
+          echo "--- emu_soft.log (last 60)"
+          tail -60 emu_soft.log || true
+
+      - name: Upload probe logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emu-probe-${{ github.run_id }}
+          path: |
+            emu_hvf.log
+            emu_soft.log
+          if-no-files-found: warn
+          retention-days: 7
