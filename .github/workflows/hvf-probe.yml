@@ -1,0 +1,29 @@
+name: hvf-probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: macos-15
+    steps:
+      - name: Hypervisor / CPU facts
+        run: |
+          set -uo pipefail
+          uname -m
+          sysctl -n machdep.cpu.brand_string || true
+          echo "hv_support=$(sysctl -n kern.hv_support 2>&1 || echo missing)"
+          echo "ncpu=$(sysctl -n hw.ncpu 2>&1 || echo missing)"
+          echo "mem=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1024 / 1024 )) MB"
+          echo "hv_vmm_present=$(sysctl -n kern.hv_vmm_present 2>&1 || echo missing)"
+          {
+            echo "| fact | value |"
+            echo "| --- | --- |"
+            echo "| arch | $(uname -m) |"
+            echo "| cpu | $(sysctl -n machdep.cpu.brand_string 2>/dev/null) |"
+            echo "| kern.hv_support | $(sysctl -n kern.hv_support 2>/dev/null) |"
+            echo "| hw.ncpu | $(sysctl -n hw.ncpu 2>/dev/null) |"
+          } >> "$GITHUB_STEP_SUMMARY"
