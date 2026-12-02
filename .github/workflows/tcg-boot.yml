@@ -1,0 +1,153 @@
+name: tcg-boot
+
+# The macOS arm64 runner has NO Hypervisor.framework:
+#   HVF error: HV_UNSUPPORTED / failed to initialize HVF
+# and the emulator refuses software emulation unless forced:
+#   "or set ANDROID_I_WANT_MY_TCG=yes to force TCG software emulation"
+# This workflow forces TCG, boots the arm64-v8a image, and — if it boots —
+# installs the executor and launches Roblox so the stage log can be pulled.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  API: "34"
+  AVD: tcg_avd
+  PKG: com.roblox.client
+  EXEC_REPO: oprty131/androidcore
+  EXEC_TAG: executor-v965
+
+jobs:
+  tcg:
+    runs-on: macos-15
+    timeout-minutes: 150
+
+    steps:
+      - name: SDK facts
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator"      >> "$GITHUB_PATH"
+          ls "$SDK/system-images/android-${API}/google_apis/arm64-v8a/" | head
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" \
+            "system-images;android-${API};google_apis;arm64-v8a" >/dev/null 2>&1 || true
+
+      - name: Create AVD
+        run: |
+          set -euo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          echo "no" | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n "$AVD" -k "system-images;android-${API};google_apis;arm64-v8a" \
+            -d pixel_6 --force
+          CFG="$HOME/.android/avd/${AVD}.avd/config.ini"
+          {
+            echo "hw.ramSize=3072"
+            echo "hw.keyboard=yes"
+            echo "hw.gpu.mode=swiftshader_indirect"
+            echo "hw.gpu.enabled=yes"
+          } >> "$CFG"
+
+      - name: Boot with TCG (software emulation, forced)
+        run: |
+          set -uo pipefail
+          SDK="$ANDROID_SDK_ROOT"
+          export ANDROID_I_WANT_MY_TCG=yes
+          nohup env ANDROID_I_WANT_MY_TCG=yes "$SDK/emulator/emulator" -avd "$AVD" \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            -gpu swiftshader_indirect -accel off -verbose \
+            > emu_tcg.log 2>&1 &
+          PID=$!
+          echo $PID > emu.pid
+          adb start-server >/dev/null 2>&1 || true
+
+          booted=""
+          start=$(date +%s)
+          for i in $(seq 1 160); do
+            if ! kill -0 "$PID" 2>/dev/null; then
+              echo "::error::emulator process exited early"
+              tail -40 emu_tcg.log
+              exit 1
+            fi
+            booted="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$booted" = "1" ]; then break; fi
+            if [ $(( i % 10 )) -eq 0 ]; then
+              now=$(date +%s)
+              echo "t+$(( now - start ))s boot_completed='${booted}' devices: $(adb devices | tr '\n' ' ')"
+              tail -2 emu_tcg.log || true
+            fi
+            sleep 15
+          done
+          if [ "$booted" != "1" ]; then
+            echo "::error::TCG boot did not reach sys.boot_completed=1"
+            tail -60 emu_tcg.log
+            exit 1
+          fi
+          echo "BOOTED after $(( $(date +%s) - start ))s"
+          adb root >/dev/null 2>&1 || true
+          adb wait-for-device
+          adb shell getprop ro.product.cpu.abi
+          adb shell getprop ro.build.version.sdk
+          adb shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0' || true
+          adb shell "svc power stayon true" || true
+          adb shell "settings put system screen_off_timeout 2147483647" || true
+          adb exec-out screencap -p > booted.png || true
+
+      - name: Install the executor and launch Roblox
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -uo pipefail
+          mkdir -p dist
+          gh release download "$EXEC_TAG" -R "$EXEC_REPO" -p '*.apk' -D dist --clobber || true
+          APK="$(ls -1 dist/*.apk 2>/dev/null | head -1)"
+          echo "APK=$APK"
+          if [ -z "${APK:-}" ]; then echo "::error::executor download failed"; exit 1; fi
+          shasum -a 256 "$APK"
+          adb install -r -d -g "$APK"
+          adb shell pm list packages | grep -i roblox || true
+          adb shell am start -W -a android.intent.action.VIEW -d "roblox://placeId=155615604" "$PKG" || true
+          sleep 30
+          for t in 30 60 120 180; do
+            adb exec-out screencap -p > "shot_${t}.png" 2>/dev/null || true
+            sleep 30
+          done
+          adb shell logcat -d -v threadtime > logcat.txt 2>/dev/null || true
+          tail -20 logcat.txt || true
+
+      - name: Pull stage log
+        if: always()
+        run: |
+          set -uo pipefail
+          mkdir -p artifacts/stage
+          for d in \
+            /sdcard/Android/media/com.roblox.client \
+            /sdcard/Android/data/com.roblox.client/files \
+            /sdcard/Download \
+            /data/local/tmp ; do
+            tag="$(echo "$d" | tr '/' '_')"
+            adb pull "$d/robloxmod_crash.log" "artifacts/stage/${tag}_robloxmod_crash.log" 2>/dev/null || true
+          done
+          adb shell 'ls -la /sdcard/Android/media/com.roblox.client 2>/dev/null' > artifacts/stage/media_listing.txt || true
+          ls -lR artifacts/stage | head -20
+          head -5 artifacts/stage/*robloxmod_crash.log 2>/dev/null | head -20
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcg-boot-${{ github.run_id }}
+          path: |
+            emu_tcg.log
+            booted.png
+            shot_*.png
+            logcat.txt
+            artifacts/
+          if-no-files-found: warn
+          retention-days: 7
