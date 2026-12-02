@@ -1,0 +1,327 @@
+name: roblox-arm64-test
+
+# Why macos-14 and not ubuntu-24.04-arm:
+#   Google does not publish the Android Emulator for linux-aarch64. `sdkmanager
+#   --list` on an arm64 host offers platform-tools and the arm64-v8a system
+#   images but NO `emulator` package, so a Linux ARM64 runner has nothing that
+#   can boot an AVD. `macos-14` is Apple-Silicon (arm64) and Google DOES ship
+#   the darwin-arm64 emulator; the arm64-v8a image then runs on Hypervisor.framework
+#   (near-native, not QEMU translation). It is free for public repositories.
+
+on:
+  workflow_dispatch:
+    inputs:
+      place_id:
+        description: "Roblox placeId to join (default: Prison Life)"
+        required: false
+        default: "155615604"
+      duration_sec:
+        description: "How long to keep the session alive while screenshotting"
+        required: false
+        default: "240"
+      login_mode:
+        description: "First run / CAPTCHA: expose adb over a tunnel, log in by hand, export the session"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: roblox-arm64-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  API: "34"
+  AVD: roblox_arm64
+  PKG: com.roblox.client
+  EXEC_REPO: oprty131/androidcore
+  EXEC_TAG: executor-v965
+  SESSION_TAG: roblox-session
+
+jobs:
+  emulator:
+    runs-on: macos-14
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Runner facts (arm64 proof)
+        run: |
+          set -euo pipefail
+          uname -a
+          sw_vers
+          echo "arch=$(uname -m)"
+          echo "## Runner: $(uname -m) / $(sw_vers -productVersion)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Android SDK packages (cmdline-tools, platform-tools, emulator, arm64-v8a image)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          echo "SDK=$SDK"
+          test -x "$SDK/cmdline-tools/latest/bin/sdkmanager"
+          echo "$SDK/cmdline-tools/latest/bin/sdkmanager" --version
+
+          # Accept every license non-interactively.
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+          # google_apis (NOT google_apis_playstore) so `adb root` works.
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" \
+            "emulator" \
+            "system-images;android-${API};google_apis;arm64-v8a"
+
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$SDK/emulator"      >> "$GITHUB_PATH"
+
+      - name: Create AVD roblox_arm64
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          echo "no" | "$SDK/cmdline-tools/latest/bin/avdmanager" create avd \
+            -n "$AVD" \
+            -k "system-images;android-${API};google_apis;arm64-v8a" \
+            -d pixel_6 \
+            --force
+
+          CFG="$HOME/.android/avd/${AVD}.avd/config.ini"
+          {
+            echo "hw.keyboard=yes"
+            echo "hw.ramSize=4096"
+            echo "disk.dataPartition.size=8G"
+            echo "hw.gpu.mode=swiftshader_indirect"
+            echo "hw.gpu.enabled=yes"
+          } >> "$CFG"
+          grep -E 'image.sysdir|hw.gpu|hw.ramSize' "$CFG" || true
+
+      - name: Boot emulator headless (adb root, no Play Store image)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
+          nohup "$SDK/emulator/emulator" -avd "$AVD" \
+            -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -accel on \
+            > emulator.log 2>&1 &
+          echo $! > emulator.pid
+
+          adb start-server
+          timeout 900 adb wait-for-device
+          for i in $(seq 1 300); do
+            booted="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$booted" = "1" ]; then break; fi
+            sleep 3
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1"
+
+          adb root >/dev/null 2>&1 || true
+          adb wait-for-device
+          adb shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0' || true
+          adb shell "svc power stayon true" || true
+          adb shell "settings put system screen_off_timeout 2147483647" || true
+
+          echo "### Emulator ready" >> "$GITHUB_STEP_SUMMARY"
+          adb shell getprop ro.product.cpu.abi
+          adb shell getprop ro.build.version.sdk
+          adb devices -l
+
+      - name: Download the executor APK from the private androidcore release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::RELEASE_TOKEN is not set. It needs read access to ${EXEC_REPO} (private)."
+            exit 1
+          fi
+          rm -rf dist && mkdir -p dist
+          gh release download "$EXEC_TAG" -R "$EXEC_REPO" -p '*.apk' -D dist --clobber
+          ls -l dist
+          APK="$(ls -1 dist/*.apk | head -1)"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          sha256sum "$APK" 2>/dev/null || shasum -a 256 "$APK"
+
+      - name: Install the executor (modded Roblox client)
+        run: |
+          set -euo pipefail
+          adb install -r -d -g "$APK"
+          adb shell pm list packages | grep -i roblox || true
+
+      - name: Restore a saved session (ROBLOX_SESSION_B64 / private release asset)
+        id: session
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          ROBLOX_SESSION_B64: ${{ secrets.ROBLOX_SESSION_B64 }}
+          ROBLOX_SESSION_ASSET_URL: ${{ secrets.ROBLOX_SESSION_ASSET_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p session
+          # 1) base64 secret (only viable for a SMALL payload: GitHub caps a
+          #    secret at 48 KB, so this is the cookie/prefs subset at best).
+          if [ -n "${ROBLOX_SESSION_B64:-}" ]; then
+            echo "session source: ROBLOX_SESSION_B64 secret"
+            printf '%s' "$ROBLOX_SESSION_B64" | base64 --decode > session/roblox_session.tar.gz 2>/dev/null \
+              || printf '%s' "$ROBLOX_SESSION_B64" | base64 -D > session/roblox_session.tar.gz
+          # 2) an explicit private asset URL.
+          elif [ -n "${ROBLOX_SESSION_ASSET_URL:-}" ]; then
+            echo "session source: ROBLOX_SESSION_ASSET_URL"
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              "$ROBLOX_SESSION_ASSET_URL" -o session/roblox_session.tar.gz
+          # 3) the asset the login_mode run stores on the private release.
+          else
+            echo "session source: release asset ${SESSION_TAG}/roblox_session.tar.gz (if any)"
+            gh release download "$SESSION_TAG" -R "$EXEC_REPO" \
+              -p 'roblox_session.tar.gz' -D session --clobber 2>/dev/null || true
+          fi
+
+          if [ -s session/roblox_session.tar.gz ]; then
+            echo "have=1" >> "$GITHUB_OUTPUT"
+            adb root >/dev/null 2>&1 || true
+            adb wait-for-device
+            adb push session/roblox_session.tar.gz /data/local/tmp/roblox_session.tar.gz
+            # The tarball members are `com.roblox.client/...`, extracted into
+            # /data/data so they land exactly where the app expects them.
+            adb shell 'tar xzf /data/local/tmp/roblox_session.tar.gz -C /data/data'
+            UID_GID="$(adb shell dumpsys package "$PKG" | sed -n 's/.*userId=\([0-9][0-9]*\).*/\1/p' | head -1 | tr -d '\r')"
+            echo "app uid=$UID_GID"
+            if [ -n "$UID_GID" ]; then
+              adb shell "chown -R ${UID_GID}:${UID_GID} /data/data/com.roblox.client"
+            fi
+            adb shell "restorecon -R /data/data/com.roblox.client" || true
+            adb shell 'rm -f /data/local/tmp/roblox_session.tar.gz'
+            echo "session restored"
+          else
+            echo "have=0" >> "$GITHUB_OUTPUT"
+            echo "no saved session - the run will start at the login screen (login_mode recommended)"
+          fi
+
+      - name: Launch Roblox
+        run: |
+          set -euo pipefail
+          PLACE_ID="${{ inputs.place_id }}"
+          echo "launching place $PLACE_ID"
+          adb shell am start -W -a android.intent.action.VIEW \
+            -d "roblox://placeId=${PLACE_ID}" "$PKG" \
+            || adb shell am start -W -a android.intent.action.VIEW \
+                 -d "roblox://experiences/start?placeId=${PLACE_ID}" "$PKG" \
+            || adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1
+          sleep 15
+          adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' || true
+
+      - name: Optional remote-control tunnel for a manual login (login_mode)
+        if: ${{ inputs.login_mode }}
+        run: |
+          set -euo pipefail
+          # adb-over-TCP on the emulator, exposed through a public TCP tunnel so
+          # you can run `adb connect <host>:<port>` + `scrcpy` from your own
+          # machine and log in by hand (CAPTCHA included).
+          adb tcpip 5555 || true
+          sleep 2
+          URL="$(curl -fsSL https://api.github.com/repos/ekzhang/bore/releases/latest \
+                 | python3 -c 'import json,sys;d=json.load(sys.stdin);print(next(a["browser_download_url"] for a in d["assets"] if "aarch64-apple-darwin" in a["name"]))')"
+          curl -fsSL "$URL" -o bore.tar.gz
+          tar xzf bore.tar.gz
+          BORE_BIN="$(find . -maxdepth 2 -type f -name bore -perm -111 | head -1)"
+          echo "bore=$BORE_BIN"
+          nohup "$BORE_BIN" local 5555 --to bore.pub > bore.log 2>&1 &
+          sleep 8
+          cat bore.log || true
+          HOSTPORT="$(grep -oE 'bore\.pub:[0-9]+' bore.log | head -1 || true)"
+          if [ -n "$HOSTPORT" ]; then
+            echo "### Remote control (login_mode)" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "On your machine:" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "adb connect ${HOSTPORT}" >> "$GITHUB_STEP_SUMMARY"
+            echo "scrcpy -s ${HOSTPORT}   # or: scrcpy --tcpip=${HOSTPORT}" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "Tunnel: adb connect ${HOSTPORT} -> scrcpy"
+          else
+            echo "::warning::bore did not report a host:port; see bore.log artifact"
+          fi
+
+      - name: Run the test and capture screenshots
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/screens
+          DUR="${{ inputs.duration_sec }}"
+          if [ "${{ inputs.login_mode }}" = "true" ]; then
+            DUR=$(( DUR > 1500 ? DUR : 1500 ))
+          fi
+          echo "capturing for ${DUR}s"
+          i=0
+          while [ "$i" -lt "$DUR" ]; do
+            i=$(( i + 10 ))
+            adb exec-out screencap -p > "artifacts/screens/t+${i}s.png" 2>/dev/null || rm -f "artifacts/screens/t+${i}s.png"
+            # keep the emulator awake and report progress every minute
+            if [ $(( i % 60 )) -eq 0 ]; then
+              echo "t+${i}s"
+              adb shell dumpsys window 2>/dev/null | grep -m1 mCurrentFocus || true
+            fi
+            sleep 10
+          done
+          ls -l artifacts/screens | tail -5
+
+      - name: Pull the executor stage log(s) and drop-dir listing
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/stage
+          for d in \
+            /sdcard/Android/media/com.roblox.client \
+            /sdcard/Android/data/com.roblox.client/files \
+            /sdcard/Download \
+            /data/local/tmp ; do
+            adb pull "$d/robloxmod_crash.log" "artifacts/stage/$(echo "$d" | tr '/' '_')_robloxmod_crash.log" 2>/dev/null || true
+            adb pull "$d/robloxmod_witness.log" "artifacts/stage/$(echo "$d" | tr '/' '_')_robloxmod_witness.log" 2>/dev/null || true
+          done
+          adb shell 'ls -la /sdcard/Android/media/com.roblox.client 2>/dev/null' > artifacts/stage/media_listing.txt || true
+          adb shell 'ls -la /sdcard/Android/media/com.roblox.client/robloxmod_scripts 2>/dev/null' >> artifacts/stage/media_listing.txt || true
+          adb shell logcat -d -v threadtime > artifacts/stage/logcat.txt 2>/dev/null || true
+          adb shell dumpsys activity activities > artifacts/stage/activities.txt 2>/dev/null || true
+          ls -lR artifacts/stage | head -40
+
+      - name: Export the logged-in session (login_mode)
+        if: ${{ always() && inputs.login_mode }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/session
+          adb root >/dev/null 2>&1 || true
+          adb wait-for-device
+          adb shell 'cd /data/data && set -- $(ls -d com.roblox.client/shared_prefs com.roblox.client/databases com.roblox.client/files com.roblox.client/app_webview com.roblox.client/no_backup 2>/dev/null); tar czf /data/local/tmp/roblox_session.tar.gz "$@"; ls -l /data/local/tmp/roblox_session.tar.gz'
+          adb pull /data/local/tmp/roblox_session.tar.gz artifacts/session/roblox_session.tar.gz || true
+          if [ -s artifacts/session/roblox_session.tar.gz ]; then
+            SIZE=$(wc -c < artifacts/session/roblox_session.tar.gz | tr -d ' ')
+            echo "session tarball: ${SIZE} bytes"
+            base64 artifacts/session/roblox_session.tar.gz > artifacts/session/roblox_session.tar.gz.b64 2>/dev/null || base64 -i artifacts/session/roblox_session.tar.gz -o artifacts/session/roblox_session.tar.gz.b64
+            B64SIZE=$(wc -c < artifacts/session/roblox_session.tar.gz.b64 | tr -d ' ')
+            echo "base64 size: ${B64SIZE} chars (GitHub secret limit is 48000)"
+            if [ -n "${GH_TOKEN:-}" ]; then
+              gh release view "$SESSION_TAG" -R "$EXEC_REPO" >/dev/null 2>&1 \
+                || gh release create "$SESSION_TAG" -R "$EXEC_REPO" \
+                     --title "Roblox session (private, CI)" \
+                     --notes "Auto-managed by .github/workflows/roblox-test.yml. Contains a logged-in /data/data/com.roblox.client subset. Never make this repository public-adjacent."
+              gh release upload "$SESSION_TAG" artifacts/session/roblox_session.tar.gz --clobber -R "$EXEC_REPO" || true
+              echo "stored as private asset ${EXEC_REPO}@${SESSION_TAG}/roblox_session.tar.gz"
+            fi
+          else
+            echo "::warning::no session tarball was produced (app data dir empty?)"
+          fi
+
+      - name: Upload artifacts (screenshots, stage logs, session export)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: roblox-arm64-test-${{ github.run_id }}
+          path: |
+            artifacts/
+            emulator.log
+            bore.log
+          if-no-files-found: warn
+          retention-days: 14
